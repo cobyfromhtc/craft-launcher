@@ -71,6 +71,8 @@ enum Primary {
         checked: bool,
     },
     Open,
+    /// No stable release; open the separate Developer Builds (Nightly) destination.
+    OpenNightly,
     Download(String),
     Unavailable(&'static str),
 }
@@ -157,6 +159,12 @@ pub(crate) const HEADER_H: f32 = 48.0;
 pub(crate) const FOOTER_H: f32 = 34.0;
 
 pub(crate) const CARD_MIN_W: f32 = 320.0;
+/// Column count and width for the app grids. Adjacent cards share a one-point border.
+pub(crate) fn app_grid_columns(width: f32) -> (usize, f32) {
+    let columns = ((width / CARD_MIN_W).floor() as usize).max(1);
+    (columns, (width + columns as f32 - 1.0) / columns as f32)
+}
+
 const CARD_H: f32 = 314.0;
 /// The app column's name and tagline sizes, to centre them on the icon.
 const TITLE_SIZE: f32 = 16.0;
@@ -441,7 +449,47 @@ impl LauncherUi {
         }
     }
 
-    pub(crate) fn footer(&mut self, ui: &mut Ui) {
+    pub(crate) fn footer(&mut self, ui: &mut Ui) -> Option<egui::Response> {
+        use artcraft_launcher_core::catalog::{GITHUB_URL, SOCIAL, WEBSITE_URL};
+        // Every link is an icon, reading Website, GitHub, Discord, then the social accounts.
+        let named =
+            |name: &'static str, label: &str, url: &'static str| widgets::IconLink { name, label: label.to_string(), tip: label.to_string(), url };
+        let mut links = vec![
+            named("Website", tl!("Website"), WEBSITE_URL),
+            named("GitHub", tl!("GitHub"), GITHUB_URL),
+            widgets::IconLink {
+                name: "Discord",
+                label: tl!("Discord").to_string(),
+                tip: tl!("Join the ArtCraft community on Discord").to_string(),
+                url: self.discord_url,
+            },
+        ];
+        links.extend(SOCIAL.iter().map(|(name, url)| widgets::IconLink {
+            name,
+            label: (*name).to_string(),
+            tip: fmt(tl!("ArtCraft on {name}"), &[("name", name)]),
+            url,
+        }));
+        let icon = 13.0;
+        let spacing = ui.spacing().item_spacing.x;
+        if self.nightly.active {
+            return ui
+                .horizontal(|ui| {
+                    // Reserve the icons' full target widths, but give the left control first focus order.
+                    let details_w = (ui.available_width() - widgets::icon_links_width(links.len(), icon) - spacing).max(0.0);
+                    let trigger = ui
+                        .allocate_ui_with_layout(vec2(details_w, ui.available_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_min_width(details_w);
+                            let trigger = self.nightly_check_details_trigger(ui);
+                            self.nightly_check_summary(ui);
+                            trigger
+                        })
+                        .inner;
+                    widgets::icon_links(ui, icon, &links);
+                    trigger
+                })
+                .inner;
+        }
         let t = Tokens::get(ui.ctx());
         let now = self.backend.now();
         let status = if self.checking {
@@ -465,28 +513,6 @@ impl LauncherUi {
             let short = fmt(tl!("Next check at {time}"), &[("time", &time)]);
             (format!("· {full}"), format!("· {short}"))
         });
-        use artcraft_launcher_core::catalog::{GITHUB_URL, SOCIAL, WEBSITE_URL};
-        // Every link is an icon, reading Website, GitHub, Discord, then the social accounts.
-        let named =
-            |name: &'static str, label: &str, url: &'static str| widgets::IconLink { name, label: label.to_string(), tip: label.to_string(), url };
-        let mut links = vec![
-            named("Website", tl!("Website"), WEBSITE_URL),
-            named("GitHub", tl!("GitHub"), GITHUB_URL),
-            widgets::IconLink {
-                name: "Discord",
-                label: tl!("Discord").to_string(),
-                tip: tl!("Join the ArtCraft community on Discord").to_string(),
-                url: self.discord_url,
-            },
-        ];
-        links.extend(SOCIAL.iter().map(|(name, url)| widgets::IconLink {
-            name,
-            label: (*name).to_string(),
-            tip: fmt(tl!("ArtCraft on {name}"), &[("name", name)]),
-            url,
-        }));
-        let icon = 13.0;
-        let spacing = ui.spacing().item_spacing.x;
         // The icons on the right keep their size; the status on the left gets what is left and
         // is cut short with "…", never drawn under them.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -515,6 +541,7 @@ impl LauncherUi {
                 }
             });
         });
+        None
     }
 
     // ---- grid ----------------------------------------------------------------------------
@@ -551,8 +578,7 @@ impl LauncherUi {
         }
         let width = ui.available_width();
         // Neighbouring cards share their 1 px hairline, like the site's `gap-px` grid.
-        let cols = ((width / CARD_MIN_W).floor() as usize).max(1);
-        let card_w = (width + (cols as f32 - 1.0)) / cols as f32;
+        let (cols, card_w) = app_grid_columns(width);
         let rows = ids.len().div_ceil(cols);
         let height = rows as f32 * (CARD_H - 1.0) + 1.0;
         let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
@@ -1013,6 +1039,13 @@ impl LauncherUi {
     }
 
     fn primary_action(&self, entry: &AppEntry, status: &AppStatus) -> Primary {
+        if self.is_nightly_only(entry) {
+            return if self.settings.nightly_enabled && self.nightly.destination_visible(self.settings.nightly_enabled) {
+                Primary::OpenNightly
+            } else {
+                Primary::Unavailable(tl!("Nightly only"))
+            };
+        }
         if !self.caps.manage_apps {
             let platform = self.platform;
             let url = entry.release().zip(platform).and_then(|(r, p)| {
@@ -1310,6 +1343,12 @@ impl LauncherUi {
             Primary::Open => {
                 if widgets::button(ui, tl!("Open"), Kind::Secondary, main_w).clicked() {
                     self.launch_app(id);
+                }
+            }
+            Primary::OpenNightly => {
+                if widgets::button(ui, tl!("Developer Builds"), Kind::Secondary, main_w).clicked() {
+                    self.nightly.active = true;
+                    self.detail = None;
                 }
             }
             Primary::Download(url) => {
@@ -1622,6 +1661,7 @@ pub(crate) fn version_line(e: &AppEntry, status: &AppStatus) -> String {
         (_, Some(i), None) => fmt(tl!("Version {version} installed"), &[("version", i)]),
         (_, None, None) if e.installed.is_some() => tl!("Installed").to_string(),
         (_, None, Some(l)) => format!("{}{released}", fmt(tl!("Version {latest}"), &[("latest", l)])),
+        (AppStatus::NoRelease, None, None) if e.app.has_separate_nightly_channel() => tl!("Available in Developer Builds").to_string(),
         (AppStatus::NoRelease, None, None) => tl!("No release published yet").to_string(),
         _ => " ".to_string(),
     }
